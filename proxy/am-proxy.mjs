@@ -10,9 +10,10 @@
 // X-Tunnel-Target: host:port. am-proxy connects to the target and answers 101, after which the connection's bytes
 // travel as binary frames. Sites therefore see this server's IP address.
 //
-// Needs Node 18 or later and cloudflared; nothing else. Run "am-proxy help" for the commands.
+// Needs Node 18 or later and cloudflared; nothing else. Runs on Linux, macOS and Windows. Run "am-proxy help" for
+// the commands.
 
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import dns from 'node:dns/promises'
 import fs from 'node:fs'
@@ -22,9 +23,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { Duplex } from 'node:stream'
 import { fileURLToPath } from 'node:url'
+import { format } from 'node:util'
 
-const VERSION = '1.0.0'
-const HOME = process.env.AM_PROXY_HOME || path.join(os.homedir(), '.am-proxy')
+const VERSION = '1.1.0'
+const WINDOWS = process.platform === 'win32'
+const HOME = process.env.AM_PROXY_HOME || (WINDOWS ? path.join(process.env.LOCALAPPDATA || os.homedir(), 'am-proxy') : path.join(os.homedir(), '.am-proxy'))
 const CONFIG = path.join(HOME, 'config.json')
 const STATE = path.join(HOME, 'state.json')
 const LOG = path.join(HOME, 'am-proxy.log')
@@ -43,8 +46,15 @@ function readJson(file) {
 function writeJson(file, value) {
   fs.mkdirSync(HOME, { recursive: true, mode: 0o700 })
   const temp = `${file}.${process.pid}.tmp`
-  fs.writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 })
-  fs.renameSync(temp, file)
+  const text = JSON.stringify(value, null, 2) + '\n'
+  fs.writeFileSync(temp, text, { mode: 0o600 })
+  try {
+    fs.renameSync(temp, file)
+  } catch {
+    // Windows refuses to replace a file another process has open for a moment; write it in place instead.
+    fs.rmSync(temp, { force: true })
+    fs.writeFileSync(file, text, { mode: 0o600 })
+  }
 }
 
 const newPassword = () => randomBytes(18).toString('base64url')
@@ -306,7 +316,7 @@ function createProxy() {
 
 function cloudflaredPath() {
   const settings = currentSettings()
-  const candidates = [process.env.AM_PROXY_CLOUDFLARED, settings.cloudflared, path.join(HOME, 'bin', 'cloudflared')].filter(Boolean)
+  const candidates = [process.env.AM_PROXY_CLOUDFLARED, settings.cloudflared, path.join(HOME, 'bin', WINDOWS ? 'cloudflared.exe' : 'cloudflared')].filter(Boolean)
   for (const candidate of candidates) if (fs.existsSync(candidate)) return candidate
   return 'cloudflared'
 }
@@ -329,7 +339,10 @@ function runTunnel(port, onState) {
     // An empty config file keeps a named tunnel's settings in ~/.cloudflared from taking over this quick tunnel.
     const empty = path.join(HOME, 'cloudflared.yml')
     if (!fs.existsSync(empty)) fs.writeFileSync(empty, '{}\n')
-    child = spawn(binary, ['tunnel', '--no-autoupdate', '--config', empty, '--url', `http://127.0.0.1:${port}`], { stdio: ['ignore', 'pipe', 'pipe'] })
+    // QUIC, cloudflared's default, runs over UDP, which home and office networks often drop or throttle; the tunnel
+    // then reconnects and cuts every connection in flight. HTTP/2 over TCP holds up; "protocol": "quic" switches back.
+    const protocol = ['http2', 'quic', 'auto'].includes(currentSettings().protocol) ? currentSettings().protocol : 'http2'
+    child = spawn(binary, ['tunnel', '--no-autoupdate', '--config', empty, '--protocol', protocol, '--url', `http://127.0.0.1:${port}`], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
     const read = chunk => {
       for (const line of String(chunk).split('\n')) {
         if (!line.trim()) continue
@@ -385,8 +398,19 @@ function runTunnel(port, onState) {
   }
 }
 
+/** In the background the server writes its own log: it has no output of its own (see start). */
+function logToFile() {
+  const stream = fs.createWriteStream(LOG, { flags: 'a', mode: 0o600 })
+  console.log = console.error = (...parts) => stream.write(format(...parts) + '\n')
+  process.on('uncaughtException', error => {
+    fs.appendFileSync(LOG, `${new Date().toISOString()} stopped: ${error.stack ?? error}\n`)
+    process.exit(1)
+  })
+}
+
 async function serve() {
   fs.mkdirSync(HOME, { recursive: true, mode: 0o700 })
+  if (process.env.AM_PROXY_DETACHED === '1') logToFile()
   const other = running()
   if (other && other.pid !== process.pid) {
     console.error(`am-proxy already runs (process ${other.pid}).`)
@@ -442,7 +466,7 @@ am-proxy is running.
   User:      ${settings.username}
   Password:  ${settings.password}
 
-Paste the Proxy line into Account Manager: Proxies → Add, or an account's Network tab.
+Paste the Proxy line into Account Manager: Proxies > Add, or an account's Network tab.
 The link changes whenever the server or its tunnel restarts; "am-proxy proxy" prints the current one.`)
 }
 
@@ -459,7 +483,7 @@ async function waitReady(timeoutMs, quiet) {
       if (await reachable(state.url)) return state
       if (!quiet && shown !== state.url) {
         shown = state.url
-        console.log(`Waiting for ${state.url} to answer…`)
+        console.log(`Waiting for ${state.url} to answer...`)
       }
     }
     await sleep(1000)
@@ -475,12 +499,18 @@ async function start(args) {
     config()
     // Start fresh logs when they grow large.
     try { if (fs.statSync(LOG).size > 5 * 1024 * 1024) fs.renameSync(LOG, `${LOG}.1`) } catch {}
-    const out = fs.openSync(LOG, 'a', 0o600)
-    const child = spawn(process.execPath, [SELF, 'serve'], { detached: true, stdio: ['ignore', out, out], cwd: HOME })
-    child.unref()
-    fs.closeSync(out)
-    if (!quiet) console.log('Starting am-proxy…')
-    for (let i = 0; i < 50 && !running(); i++) await sleep(100)
+    const env = { ...process.env, AM_PROXY_HOME: HOME, AM_PROXY_DETACHED: '1' }
+    if (WINDOWS) {
+      // A program Node starts on Windows inherits every handle that can be passed on, the pipe capturing this
+      // command's output among them, which would then never end. Start-Process starts the server apart from that.
+      const quote = text => `'${text.replace(/'/g, "''")}'`
+      const command = `Start-Process -FilePath ${quote(process.execPath)} -ArgumentList ${quote(`"${SELF}"`)}, 'serve' -WorkingDirectory ${quote(HOME)} -WindowStyle Hidden`
+      execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { env, stdio: 'ignore', windowsHide: true })
+    } else {
+      spawn(process.execPath, [SELF, 'serve'], { detached: true, stdio: 'ignore', cwd: HOME, env }).unref()
+    }
+    if (!quiet) console.log('Starting am-proxy...')
+    for (let i = 0; i < 150 && !running(); i++) await sleep(100)
     state = running()
     if (!state) {
       console.error(`am-proxy did not start. Its log, ${LOG}, says:\n`)
@@ -500,6 +530,7 @@ async function start(args) {
     process.exit(1)
   }
   printInfo(state)
+  if (!(await reachable(state.url))) console.log('\nThe link does not answer from this computer yet; it usually does within a minute. "am-proxy status" checks again.')
 }
 
 async function status() {
@@ -523,9 +554,14 @@ async function stop({ quiet = false } = {}) {
     if (!quiet) console.log('am-proxy is not running.')
     return
   }
-  process.kill(state.pid, 'SIGTERM')
-  for (let i = 0; i < 50 && alive(state.pid); i++) await sleep(100)
-  if (alive(state.pid)) process.kill(state.pid, 'SIGKILL')
+  if (WINDOWS) {
+    // Windows has no signal to ask a process to finish; end the server and its cloudflared together.
+    try { execFileSync('taskkill', ['/PID', String(state.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }) } catch {}
+  } else {
+    process.kill(state.pid, 'SIGTERM')
+    for (let i = 0; i < 50 && alive(state.pid); i++) await sleep(100)
+    if (alive(state.pid)) process.kill(state.pid, 'SIGKILL')
+  }
   fs.rmSync(STATE, { force: true })
   if (!quiet) console.log('am-proxy stopped.')
 }
@@ -579,9 +615,9 @@ function printProxy() {
 
 async function uninstall() {
   await stop({ quiet: true })
+  if (WINDOWS) return uninstallWindows()
   const wrapper = path.join(os.homedir(), '.local', 'bin', 'am-proxy')
   try {
-    const { execFileSync } = await import('node:child_process')
     const current = execFileSync('crontab', ['-l'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
     const kept = current.split('\n').filter(line => !line.includes('# am-proxy')).join('\n')
     if (kept !== current) execFileSync('crontab', ['-'], { input: kept.trimEnd() ? `${kept.trimEnd()}\n` : '' })
@@ -591,11 +627,36 @@ async function uninstall() {
   console.log('am-proxy is removed.')
 }
 
+/** Remove the sign-in task, the PATH entry and the folder (which holds the Node.js running this, so it goes last). */
+function uninstallWindows() {
+  const settings = readJson(CONFIG) ?? {}
+  const task = settings.autostartTask || 'am-proxy'
+  const script = [
+    `Unregister-ScheduledTask -TaskName '${task.replace(/'/g, "''")}' -Confirm:$false -ErrorAction SilentlyContinue`,
+    `Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name '${task.replace(/'/g, "''")}' -ErrorAction SilentlyContinue`,
+    `$path = [Environment]::GetEnvironmentVariable('Path', 'User')`,
+    `if ($path) { [Environment]::SetEnvironmentVariable('Path', (($path -split ';') | Where-Object { $_ -and $_.TrimEnd('\\') -ne '${HOME.replace(/'/g, "''")}' }) -join ';', 'User') }`,
+  ].join('; ')
+  try { execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: 'ignore', windowsHide: true }) } catch {}
+  // This Node.js may live in the folder, and Windows keeps a running program's files; delete it once this has exited.
+  spawn('cmd.exe', ['/d', '/c', `ping -n 3 127.0.0.1 >nul & rmdir /s /q "${HOME}"`], { detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true, cwd: os.tmpdir() }).unref()
+  console.log('am-proxy is removed.')
+}
+
+/** For the installers: set one value in config.json, keeping the rest (the user and password among them). */
+function setConfig([key, value]) {
+  if (!['cloudflared', 'autostartTask'].includes(key)) {
+    console.error(`Unknown setting "${key}".`)
+    process.exit(2)
+  }
+  writeJson(CONFIG, { ...config(), [key]: value })
+}
+
 const HELP = `am-proxy ${VERSION}: a proxy for Account Manager, reachable through a Cloudflare quick tunnel.
 
   am-proxy start                 start in the background and print the proxy address
   am-proxy status                whether it runs, its address and whether the link answers
-  am-proxy proxy                 print only the proxy address (wss://user:password@….trycloudflare.com)
+  am-proxy proxy                 print only the proxy address (wss://user:password@....trycloudflare.com)
   am-proxy credentials [--reset] print the user and password; --reset sets a new password
   am-proxy restart               stop and start again (the link changes)
   am-proxy stop                  stop it
@@ -603,7 +664,8 @@ const HELP = `am-proxy ${VERSION}: a proxy for Account Manager, reachable throug
   am-proxy uninstall             stop it and remove it, its settings and its autostart
   am-proxy serve                 run in the foreground (what start runs in the background)
 
-Files are in ${HOME}. Set "allowPrivate": true in config.json to let the proxy reach this machine's own networks.`
+Files are in ${HOME}. In config.json, "allowPrivate": true lets the proxy reach this machine's own networks, and
+"protocol": "quic" (or "auto") carries the tunnel over UDP instead of TCP; restart after changing them.`
 
 const [command = 'help', ...args] = process.argv.slice(2)
 switch (command) {
@@ -616,6 +678,7 @@ switch (command) {
   case 'credentials': await credentials(args); break
   case 'logs': logs(args); break
   case 'uninstall': await uninstall(); break
+  case '_set': setConfig(args); break
   case 'version': case '--version': console.log(VERSION); break
   case 'help': case '--help': case '-h': console.log(HELP); break
   default:
