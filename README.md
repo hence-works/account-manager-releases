@@ -8,4 +8,14 @@ Windows installers for [Account Manager](https://account-manager.hence.works), p
 - [Terms of Service](https://account-manager.hence.works/terms)
 - Contact: privacy@hence.works
 
-This repository holds releases only; they are published automatically by the app's build.
+## Proxy server
+
+`proxy/` holds am-proxy, a proxy for Account Manager that runs on any Linux or macOS machine and is reachable from anywhere through a free Cloudflare quick tunnel. Install and start it with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hence-works/account-manager-releases/main/proxy/install.sh | sh
+```
+
+It prints a `wss://…trycloudflare.com` address to paste into Account Manager as a proxy. `am-proxy help` lists its commands.
+
+Apart from `proxy/`, this repository holds releases only; they are published automatically by the app's build.
